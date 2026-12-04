@@ -21,9 +21,17 @@ public record CreateLotRequest(
 
         String description,
 
-        @NotNull(message = "must not be null")
         @Positive(message = "must be greater than 0")
         Long startingPriceCents,
+
+        @Positive(message = "must be greater than 0")
+        Long startingAmountCents,
+
+        @Pattern(
+                regexp = "USD|CAD|EUR",
+                message = "must be one of: USD, CAD, EUR"
+        )
+        String currencyCode,
 
         @Positive(message = "must be greater than 0")
         Long minIncrementCents,

@@ -54,6 +54,8 @@ public class LotController {
                 request.title(),
                 request.description(),
                 request.startingPriceCents(),
+                request.startingAmountCents(),
+                request.currencyCode(),
                 request.minIncrementCents(),
                 request.status(),
                 request.closeTime()

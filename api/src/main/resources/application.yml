@@ -10,6 +10,9 @@ spring:
     locations: classpath:db/migration
     user: ${SPRING_FLYWAY_USER:app}
     password: ${SPRING_FLYWAY_PASSWORD:app}
+    target: ${SPRING_FLYWAY_TARGET:latest}
+    postgresql:
+      transactional-lock: false
   data:
     redis:
       host: ${SPRING_DATA_REDIS_HOST:localhost}
@@ -47,3 +50,5 @@ management:
 app:
   auth:
     jwt-secret: ${JWT_SECRET:}
+  migration:
+    lots-money-phase: ${LOTS_MONEY_PHASE:NEW_ONLY}

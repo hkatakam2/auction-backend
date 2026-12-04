@@ -11,10 +11,13 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 @Service
 public class LotService {
+
+    private static final Set<String> SUPPORTED_CURRENCIES = Set.of("USD", "CAD", "EUR");
 
     private final LotRepository lotRepository;
     private final Clock clock;
@@ -30,32 +33,62 @@ public class LotService {
             UUID sellerDealerId,
             String title,
             String description,
-            long startingPriceCents,
+            Long startingPriceCents,
+            Long startingAmountCents,
+            String currencyCode,
             Long minIncrementCents,
             String status,
             Instant closeTime
     ) {
         Instant now = clock.instant();
 
-        if (startingPriceCents <= 0) {
+        if (startingAmountCents == null && startingPriceCents == null) {
             throw new DomainValidationException(
                     "VALIDATION_ERROR",
-                    "starting_price_cents must be greater than 0",
-                    Map.of("field", "starting_price_cents")
+                    "starting_amount_cents is required",
+                    List.of(Map.of("field", "starting_amount_cents", "message", "must not be null"))
             );
         }
+        if (startingAmountCents != null && startingPriceCents != null
+                && !startingAmountCents.equals(startingPriceCents)) {
+            throw new DomainValidationException(
+                    "VALIDATION_ERROR",
+                    "starting_amount_cents and starting_price_cents must match when both are provided",
+                    List.of(Map.of("field", "starting_amount_cents", "message", "must match starting_price_cents"))
+            );
+        }
+
+        long resolvedAmount = startingAmountCents != null ? startingAmountCents : startingPriceCents;
+        String amountField = startingAmountCents != null ? "starting_amount_cents" : "starting_price_cents";
+        if (resolvedAmount <= 0) {
+            throw new DomainValidationException(
+                    "VALIDATION_ERROR",
+                    amountField + " must be greater than 0",
+                    List.of(Map.of("field", amountField, "message", "must be greater than 0"))
+            );
+        }
+
+        String resolvedCurrency = (currencyCode == null || currencyCode.isBlank()) ? "USD" : currencyCode;
+        if (!SUPPORTED_CURRENCIES.contains(resolvedCurrency)) {
+            throw new DomainValidationException(
+                    "VALIDATION_ERROR",
+                    "currency_code must be one of: USD, CAD, EUR",
+                    List.of(Map.of("field", "currency_code", "message", "must be one of: USD, CAD, EUR"))
+            );
+        }
+
         if (minIncrementCents != null && minIncrementCents <= 0) {
             throw new DomainValidationException(
                     "VALIDATION_ERROR",
                     "min_increment_cents must be greater than 0",
-                    Map.of("field", "min_increment_cents")
+                    List.of(Map.of("field", "min_increment_cents", "message", "must be greater than 0"))
             );
         }
         if (closeTime == null || !closeTime.isAfter(now)) {
             throw new DomainValidationException(
                     "INVALID_CLOSE_TIME",
                     "close_time must be in the future",
-                    Map.of("field", "close_time")
+                    List.of(Map.of("field", "close_time", "message", "must be in the future"))
             );
         }
 
@@ -68,7 +101,8 @@ public class LotService {
                 sellerDealerId,
                 title,
                 description,
-                startingPriceCents,
+                resolvedAmount,
+                resolvedCurrency,
                 resolvedMinIncrement,
                 null,
                 null,

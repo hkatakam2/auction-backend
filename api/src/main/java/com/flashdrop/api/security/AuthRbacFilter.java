@@ -164,8 +164,14 @@ public class AuthRbacFilter extends OncePerRequestFilter {
     }
 
     private static boolean isSupportReadOnlyAuthorized(String method, String path) {
+        if ("POST".equals(method)) {
+            return "/availability".equals(path);
+        }
         if (!"GET".equals(method)) {
             return false;
+        }
+        if (isLotBidsPath(path)) {
+            return true;
         }
         for (String prefix : SUPPORT_READONLY_PREFIXES) {
             if (prefix.equals(path) || isSingleSegmentChild(path, prefix + "/")) {
@@ -177,7 +183,7 @@ public class AuthRbacFilter extends OncePerRequestFilter {
 
     private static boolean isDealerAuthorized(AuthenticatedPrincipal principal, String method, String path) {
         if ("GET".equals(method)) {
-            if ("/lots".equals(path) || isSingleSegmentChild(path, "/lots/")) {
+            if ("/lots".equals(path) || isSingleSegmentChild(path, "/lots/") || isLotBidsPath(path)) {
                 return true;
             }
             if (isSingleSegmentChild(path, "/inventory/")) {
@@ -193,9 +199,17 @@ public class AuthRbacFilter extends OncePerRequestFilter {
             return false;
         }
         if ("POST".equals(method)) {
-            return "/lots".equals(path) || "/reservations".equals(path);
+            return "/lots".equals(path) || "/reservations".equals(path) || "/availability".equals(path);
         }
         return false;
+    }
+
+    private static boolean isLotBidsPath(String path) {
+        if (!path.startsWith("/lots/") || !path.endsWith("/bids")) {
+            return false;
+        }
+        String lotIdSegment = path.substring("/lots/".length(), path.length() - "/bids".length());
+        return !lotIdSegment.isEmpty() && !lotIdSegment.contains("/");
     }
 
     private static boolean isSingleSegmentChild(String path, String prefixWithSlash) {
