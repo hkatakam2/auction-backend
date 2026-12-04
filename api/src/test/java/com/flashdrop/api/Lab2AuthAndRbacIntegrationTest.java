@@ -354,7 +354,7 @@ class Lab2AuthAndRbacIntegrationTest {
                   "sku_id": "%s",
                   "seller_dealer_id": "%s",
                   "title": "Dealer A Lot",
-                  "starting_price_cents": 50000,
+                  "starting_amount_cents": 50000,
                   "close_time": "%s"
                 }
                 """.formatted(skuId, dealerAId, closeTime), dealerAToken);
@@ -366,7 +366,7 @@ class Lab2AuthAndRbacIntegrationTest {
                 {
                   "seller_dealer_id": "%s",
                   "title": "Spoofed Seller Lot",
-                  "starting_price_cents": 50000,
+                  "starting_amount_cents": 50000,
                   "close_time": "%s"
                 }
                 """.formatted(dealerBId, closeTime), dealerAToken);
@@ -375,7 +375,7 @@ class Lab2AuthAndRbacIntegrationTest {
         HttpResponse<String> missingSellerLotResp = postJson("/lots", """
                 {
                   "title": "Missing Seller Lot",
-                  "starting_price_cents": 50000,
+                  "starting_amount_cents": 50000,
                   "close_time": "%s"
                 }
                 """.formatted(closeTime), dealerAToken);

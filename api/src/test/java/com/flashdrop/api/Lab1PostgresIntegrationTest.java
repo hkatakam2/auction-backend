@@ -226,12 +226,14 @@ class Lab1PostgresIntegrationTest {
                                   "sku_id": "%s",
                                   "title": "Linked Lot",
                                   "description": "Linked to SKU",
-                                  "starting_price_cents": 50000,
+                                  "starting_amount_cents": 50000,
                                   "close_time": "%s"
                                 }
                                 """.formatted(skuId, closeTime)))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.sku_id").value(skuId.toString()))
+                .andExpect(jsonPath("$.starting_amount_cents").value(50000))
+                .andExpect(jsonPath("$.currency_code").value("USD"))
                 .andExpect(jsonPath("$.close_time").value(closeTime))
                 .andExpect(jsonPath("$.created_at").value(FIXED_NOW.toString()))
                 .andReturn();
@@ -251,7 +253,7 @@ class Lab1PostgresIntegrationTest {
                         .content("""
                                 {
                                   "title": "Unlinked Lot",
-                                  "starting_price_cents": 15000,
+                                  "starting_amount_cents": 15000,
                                   "close_time": "%s"
                                 }
                                 """.formatted(closeTime)))
@@ -267,7 +269,7 @@ class Lab1PostgresIntegrationTest {
                         .content("""
                                 {
                                   "title": "Expired Lot",
-                                  "starting_price_cents": 15000,
+                                  "starting_amount_cents": 15000,
                                   "close_time": "%s"
                                 }
                                 """.formatted(FIXED_NOW.toString())))

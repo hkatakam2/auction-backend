@@ -220,13 +220,14 @@ class Lab1HttpContractTest {
                         .content("""
                                 {
                                   "title": "Lot 01 - Rare Watch",
-                                  "starting_price_cents": 100000,
+                                  "starting_amount_cents": 100000,
                                   "close_time": "%s"
                                 }
                                 """.formatted(futureClose)))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.title").value("Lot 01 - Rare Watch"))
-                .andExpect(jsonPath("$.starting_price_cents").value(100000))
+                .andExpect(jsonPath("$.starting_amount_cents").value(100000))
+                .andExpect(jsonPath("$.currency_code").value("USD"))
                 .andExpect(jsonPath("$.min_increment_cents").value(100))
                 .andExpect(jsonPath("$.status").value("OPEN"))
                 .andExpect(jsonPath("$.close_time").value(futureClose))
@@ -302,7 +303,7 @@ class Lab1HttpContractTest {
     }
 
     @Test
-    void rejectsNonPositiveStartingPriceCents() throws Exception {
+    void rejectsNonPositiveStartingAmountCents() throws Exception {
         String futureClose = FIXED_NOW.plusSeconds(3600).toString();
         for (long badPrice : new long[]{0L, -500L}) {
             mockMvc.perform(post("/lots")
@@ -311,14 +312,14 @@ class Lab1HttpContractTest {
                             .content("""
                                     {
                                       "title": "Invalid Price Lot",
-                                      "starting_price_cents": %d,
+                                      "starting_amount_cents": %d,
                                       "close_time": "%s"
                                     }
                                     """.formatted(badPrice, futureClose)))
                     .andExpect(status().isBadRequest())
                     .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
                     .andExpect(jsonPath("$.code").value("VALIDATION_ERROR"))
-                    .andExpect(jsonPath("$.details[0].field").value("starting_price_cents"))
+                    .andExpect(jsonPath("$.details[0].field").value("starting_amount_cents"))
                     .andExpect(jsonPath("$.request_id").isNotEmpty());
         }
     }
@@ -332,7 +333,7 @@ class Lab1HttpContractTest {
                             .content("""
                                     {
                                       "title": "Past Or Equal Close Time Lot",
-                                      "starting_price_cents": 1000,
+                                      "starting_amount_cents": 1000,
                                       "close_time": "%s"
                                     }
                                     """.formatted(badCloseTime.toString())))

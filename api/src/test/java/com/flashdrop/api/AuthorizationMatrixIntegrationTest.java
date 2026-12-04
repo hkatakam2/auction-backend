@@ -215,7 +215,7 @@ class AuthorizationMatrixIntegrationTest {
                   "sku_id": "{skuId}",
                   "seller_dealer_id": "{dealerAId}",
                   "title": "Lot A {unique}",
-                  "starting_price_cents": 15000,
+                  "starting_amount_cents": 15000,
                   "close_time": "{closeTime}"
                 }
                 """;
@@ -224,7 +224,7 @@ class AuthorizationMatrixIntegrationTest {
                   "sku_id": "{skuId}",
                   "seller_dealer_id": "{dealerBId}",
                   "title": "Lot B {unique}",
-                  "starting_price_cents": 15000,
+                  "starting_amount_cents": 15000,
                   "close_time": "{closeTime}"
                 }
                 """;
@@ -232,7 +232,7 @@ class AuthorizationMatrixIntegrationTest {
                 {
                   "sku_id": "{skuId}",
                   "title": "Lot Missing Seller {unique}",
-                  "starting_price_cents": 15000,
+                  "starting_amount_cents": 15000,
                   "close_time": "{closeTime}"
                 }
                 """;
@@ -463,10 +463,10 @@ class AuthorizationMatrixIntegrationTest {
         OffsetDateTime now = OffsetDateTime.ofInstant(mutableClock.instant(), ZoneOffset.UTC);
         jdbcClient.sql("""
                         INSERT INTO lots (
-                            id, sku_id, seller_dealer_id, title, starting_price_cents,
+                            id, sku_id, seller_dealer_id, title, starting_amount_cents, currency_code,
                             min_increment_cents, status, close_time, version, created_at, updated_at
                         )
-                        VALUES (:id, :skuId, :sellerDealerId, :title, 10000, 100, 'OPEN', :closeTime, 0, :now, :now)
+                        VALUES (:id, :skuId, :sellerDealerId, :title, 10000, 'USD', 100, 'OPEN', :closeTime, 0, :now, :now)
                         """)
                 .param("id", id)
                 .param("skuId", lotSkuId)

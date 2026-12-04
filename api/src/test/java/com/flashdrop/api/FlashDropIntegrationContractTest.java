@@ -217,7 +217,7 @@ class FlashDropIntegrationContractTest {
                   "sku_id": "%s",
                   "title": "Lot 01 - GT3 Exhaust Drop",
                   "description": "Factory sealed titanium unit",
-                  "starting_price_cents": 150000,
+                  "starting_amount_cents": 150000,
                   "min_increment_cents": 500,
                   "close_time": "%s"
                 }
@@ -230,6 +230,8 @@ class FlashDropIntegrationContractTest {
         JsonNode lotCreated = jsonMapper.readTree(lotCreateResp.body());
         assertThat(lotCreated.path("id").asString()).isEqualTo(lotId.toString());
         assertThat(lotCreated.path("sku_id").asString()).isEqualTo(skuId.toString());
+        assertThat(lotCreated.path("starting_amount_cents").asLong()).isEqualTo(150000L);
+        assertThat(lotCreated.path("currency_code").asString()).isEqualTo("USD");
         assertThat(lotCreated.path("status").asString()).isEqualTo("OPEN");
         assertThat(Instant.parse(lotCreated.path("close_time").asString())).isEqualTo(Instant.parse(closeTime));
         assertThat(Instant.parse(lotCreated.path("created_at").asString())).isEqualTo(pinned);
@@ -257,7 +259,7 @@ class FlashDropIntegrationContractTest {
         String lotPayload = """
                 {
                   "title": "Clock Determinism Lot",
-                  "starting_price_cents": 50000,
+                  "starting_amount_cents": 50000,
                   "close_time": "2026-12-01T12:05:00Z"
                 }
                 """;
