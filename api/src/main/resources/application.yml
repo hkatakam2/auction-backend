@@ -3,11 +3,13 @@ spring:
     name: flashdrop-api
   datasource:
     url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/flashdrop}
-    username: ${SPRING_DATASOURCE_USERNAME:flashdrop}
-    password: ${SPRING_DATASOURCE_PASSWORD:flashdrop}
+    username: ${SPRING_DATASOURCE_USERNAME:app_runtime}
+    password: ${SPRING_DATASOURCE_PASSWORD:app_runtime}
   flyway:
     enabled: true
     locations: classpath:db/migration
+    user: ${SPRING_FLYWAY_USER:app}
+    password: ${SPRING_FLYWAY_PASSWORD:app}
   data:
     redis:
       host: ${SPRING_DATA_REDIS_HOST:localhost}
@@ -41,3 +43,7 @@ management:
         readiness:
           include: readinessState,db,redis
           additional-path: "server:/health/ready"
+
+app:
+  auth:
+    jwt-secret: ${JWT_SECRET:}
