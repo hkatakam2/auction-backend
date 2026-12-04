@@ -165,3 +165,88 @@ This log records where AI-generated code, schema definitions, validation rules, 
 - **Effective prompting & review practices:**
   - Explicitly pairing happy-path auth with adversarial failure cases (replaying `rt1` after `rt2 -> rt3` rotation, advancing `MutableClock` by `14m59s` vs. `15m00s`, inserting for a sibling dealer, querying `flyway_schema_history` as `app_runtime`) prevented superficial security implementations.
   - Verifying `make lab-2` from `docker compose down -v` and running `mvn test` with all env vars unset ensured Flyway `app` vs. `app_runtime` bootstrapping and CI execution work with zero manual setup.
+
+
+---
+
+## Lab 3: Query Performance, Indexing & Zero-Downtime Migrations Review Log
+
+### Observed AI Bugs & Corrections (Lab 3)
+
+| Date / Lab | Component / Area | AI Output | Observed Bug / Failure Mode | Fix & Reasoning | Preventive Guardrail |
+| --- | --- | --- | --- | --- | --- |
+| 2026-12-04 / Lab 3 | Flyway & Concurrent DDL (`V6`, `V8`, `application.yml`, `FlashDropApiApplication`) | Placed `CREATE INDEX CONCURRENTLY` and multi-step `VALIDATE CONSTRAINT` in standard Flyway SQL scripts without `.sql.conf` or `transactional-lock` overrides | PostgreSQL rejects `CREATE INDEX CONCURRENTLY` inside a transaction block (SQLState `25001`), Flyway's default `postgresql.transactional.lock=true` wraps migrations in a transactional advisory lock, and `idx_bids_lot_amount_created` already existed in `V1` | Added `V6__add_composite_indexes.sql.conf` and `V8__validate_lots_money_columns.sql.conf` (`executeInTransaction=false`), set `spring.flyway.postgresql.transactional-lock: false` in `application.yml` and `--migrate-only`, used `IF NOT EXISTS`, and verified `pg_index.indisvalid = true` | `ZeroDowntimeLotsMoneyMigrationTest`, `QueryPerformanceIntegrationTest`, `make lab-3` |
+| 2026-12-04 / Lab 3 | Batched Availability & Covering Index (`AvailabilityService`, `AvailabilityRepository`, `V6`) | Naive per-SKU loop / untyped `IN` binding and non-covering `(warehouse_id, sku_id)` index | Per-SKU lookups cause 25x N+1 round-trips; mixing UUID `sku_id` and string `sku_code` breaks PostgreSQL UUID array casts; omitting `INCLUDE (available_qty)` forces heap fetches; map lookups drop duplicate/missing item ordering | Deduplicated items into `LinkedHashSet<UUID>` and `LinkedHashSet<String>` (`AvailabilityService`), bound typed JDBC arrays (`createArrayOf`) with `ANY(...)`, reassembled responses in original order defaulting missing/wrong-warehouse SKUs to `0`/`false`, and created `idx_inventory_wh_sku_avail (warehouse_id, sku_id) INCLUDE (available_qty)` | `AvailabilityServiceBatchingTest`, `QueryPerformanceIntegrationTest`, `make lab-3` |
+| 2026-12-04 / Lab 3 | Zero-Downtime Expand-and-Contract & Backfill (`V7`–`V9`, `LotRepository`, `CreateLotRequest`, `backfill_lots_money.sh`) | Unguarded `ALTER TABLE` / single-transaction `UPDATE`, un-trimmed `CHAR(3)` reads, and hard schema cutover | Unguarded `ALTER TABLE` queues behind active queries and blocks all traffic (`ACCESS EXCLUSIVE`); single-transaction backfills hold long row locks; `CHAR(3)` pads strings; hard schema cutover breaks live requests with `starting_price_cents` | Added `SET lock_timeout = '2s'` before every DDL in `V7`–`V9`, used `NOT VALID` + online `VALIDATE CONSTRAINT`, backfilled in `5,000`-row `FOR UPDATE SKIP LOCKED` chunks (`25ms` pause), trimmed `currency_code`, and implemented `LEGACY`/`DUAL_WRITE`/`NEW_ONLY` branching in `LotRepository` + `CreateLotRequest` | `ZeroDowntimeLotsMoneyMigrationTest`, `scripts/verify_zero_downtime_migration.sh` (`http_req_failed: rate==0`), `make lab-3` |
+
+### Detailed Bug / Review Entries (Lab 3)
+
+#### Entry 1: Flyway Transactional Locking Breaking `CREATE INDEX CONCURRENTLY` & Online `VALIDATE`
+
+- **Date / Context:** 2026-12-04 / Lab 3 (`V6__add_composite_indexes.sql`, `V8__validate_lots_money_columns.sql`, `application.yml`, `FlashDropApiApplication`)
+- **What AI Generated:**
+  Initial concurrent index and constraint validation migrations used `CREATE INDEX CONCURRENTLY` (`V6`) and `VALIDATE CONSTRAINT` + `SET NOT NULL` (`V8`) as plain `.sql` files under Flyway's default PostgreSQL configuration.
+- **Observed Bug or Subtle Risk:**
+  - Flyway executes `.sql` migrations inside a single transaction by default and acquires a transactional advisory lock (`flyway.postgresql.transactional.lock=true`), causing PostgreSQL to fail `CREATE INDEX CONCURRENTLY` with SQLState `25001` (`cannot run inside a transaction block`).
+  - Without `IF NOT EXISTS` on `idx_bids_lot_amount_created`, fresh databases that already applied `V1__init_core_schema.sql` fail on duplicate index creation; additionally, an interrupted `CONCURRENTLY` build can leave an `INVALID` index (`indisvalid = false`) unnoticed.
+- **My Reasoning & Fix:**
+  1. Added companion `.sql.conf` files (`V6__add_composite_indexes.sql.conf` and `V8__validate_lots_money_columns.sql.conf`) with `executeInTransaction=false`.
+  2. Set `spring.flyway.postgresql.transactional-lock: false` in `application.yml` and passed `Map.of("flyway.postgresql.transactional.lock", "false")` in `FlashDropApiApplication.runMigrationsOnly()` (`--migrate-only`).
+  3. Kept `CREATE INDEX CONCURRENTLY IF NOT EXISTS` in `V6` and asserted `pg_index.indisvalid = true` for both Lab 3 indexes in `make lab-3`.
+- **Verification Added:**
+  - `ZeroDowntimeLotsMoneyMigrationTest.migrationScriptsFollowLockTimeoutNotValidAndNonTransactionalRules` verifies `V8__validate_lots_money_columns.sql.conf` and `SET lock_timeout = '2s'`.
+  - `make lab-3` checks `pg_index.indisvalid = true` (`Valid Lab 3 indexes: 2/2`) before running `EXPLAIN (ANALYZE, BUFFERS)`.
+
+#### Entry 2: Batched Availability Type Splitting, Order Preservation, and Covering Index Heap Fetches
+
+- **Date / Context:** 2026-12-04 / Lab 3 (`AvailabilityService`, `AvailabilityRepository`, `V6__add_composite_indexes.sql`, `scripts/seed_1m.sql`)
+- **What AI Generated:**
+  Early availability batching prototypes either queried one SKU per iteration (25 round-trips per `POST /availability`), passed mixed UUID/text identifiers into a single `uuid[]` parameter, or created a composite index on `(warehouse_id, sku_id)` without `INCLUDE (available_qty)`.
+- **Observed Bug or Subtle Risk:**
+  - Sending mixed UUIDs and string `sku_code` values (such as `"SKU-NONEXISTENT-999"`) to `createArrayOf("uuid", ...)` throws `IllegalArgumentException` / SQL type errors; conversely, returning a DB `Map` directly drops duplicate cart lines, wrong-warehouse items, or missing SKUs instead of preserving request order.
+  - Without `INCLUDE (available_qty)` and a post-seed `VACUUM ANALYZE`, PostgreSQL falls back to an `Index Scan` with heap fetches on every matched SKU instead of a pure `Index Only Scan`.
+- **My Reasoning & Fix:**
+  1. Split incoming items in `AvailabilityService.checkAvailability` into deduplicated `LinkedHashSet<UUID>` and `LinkedHashSet<String>` sets, calling `AvailabilityRepository.findAvailableQuantitiesByWarehouseAndSkuIds` and `...AndSkuCodes` via JDBC `createArrayOf` with `ANY(...)`.
+  2. Reconstructed the response list in original request order so duplicate SKUs, wrong-warehouse SKUs, and nonexistent SKUs deterministically return `available_qty = 0, in_stock = false` when absent from the matched warehouse map.
+  3. Defined `idx_inventory_wh_sku_avail ON inventory_items (warehouse_id, sku_id) INCLUDE (available_qty)` in `V6` and included `VACUUM ANALYZE inventory_items, lots, bids;` in `scripts/seed_1m.sql` and `QueryPerformanceIntegrationTest`.
+- **Verification Added:**
+  - `AvailabilityServiceBatchingTest.checkAvailabilityBatches25UuidItemsIntoSingleRepositoryCallAndPreservesOrder` asserts `times(1)` repository invocation, deduplication (`25 -> 24` distinct UUIDs), and exact item-order fidelity.
+  - `QueryPerformanceIntegrationTest` asserts `EXPLAIN (FORMAT JSON)` selects `Index Only Scan` on `idx_inventory_wh_sku_avail` with zero `Seq Scan`, and `make lab-3` asserts `Heap Fetches: 0` (`0.077 ms`).
+
+#### Entry 3: Expand-and-Contract Lock Safety, Chunked Backfill, and Live Dual-Write Compatibility
+
+- **Date / Context:** 2026-12-04 / Lab 3 (`V7`–`V9`, `LotRepository`, `CreateLotRequest`, `AdminMigrationController`, `scripts/backfill_lots_money.sh`)
+- **What AI Generated:**
+  A direct schema refactor (`ALTER TABLE lots ADD COLUMN ... NOT NULL` + `UPDATE lots SET ...` + `DROP COLUMN starting_price_cents`) or fixed startup-only phase config cannot complete without locking live `POST /lots` and `GET /lots/{id}` requests or restarting the API mid-migration.
+- **Observed Bug or Subtle Risk:**
+  - An unguarded `ALTER TABLE` waiting for an `ACCESS EXCLUSIVE` lock stalls every subsequent reader and writer behind the lock queue; a single-transaction `UPDATE` across `50,000+` rows locks the whole table during backfill.
+  - `CHAR(3)` columns in PostgreSQL return fixed-width padded strings via JDBC unless trimmed, and legacy payloads sending `starting_price_cents` without `currency_code` fail once `V9` drops `starting_price_cents` unless `LotService` and `LotRepository` bridge phases cleanly.
+- **My Reasoning & Fix:**
+  1. Guarded every DDL statement in `V7`, `V8`, and `V9` with `SET lock_timeout = '2s';` (`RESET lock_timeout;` at script end) and split constraint addition (`NOT VALID` in `V7`) from online validation (`VALIDATE CONSTRAINT` + `SET NOT NULL` in `V8`).
+  2. Implemented `LotsMoneyPhaseState` (`LEGACY -> DUAL_WRITE -> NEW_ONLY`) toggleable at runtime via `ADMIN`-only `POST /admin/migration/lots-money-phase`, paired with `COALESCE` dual-read / dual-write SQL in `LotRepository` and `.trim()` on `CHAR(3)` `currency_code`.
+  3. Implemented `scripts/backfill_lots_money.sh` using `ORDER BY id LIMIT 5000 FOR UPDATE SKIP LOCKED` with a `25ms` inter-batch sleep and ran `V7`–`V9` online via `FlashDropApiApplication --migrate-only`.
+- **Verification Added:**
+  - `ZeroDowntimeLotsMoneyMigrationTest` verifies sequential `V6 -> V7 -> DUAL_WRITE -> backfill -> V8 -> NEW_ONLY -> V9` behavior across legacy, `EUR`, and `CAD` payloads.
+  - `scripts/verify_zero_downtime_migration.sh` runs continuous k6 `POST /lots` + `GET /lots/{id}` traffic (`15 req/s`) across all 4 phases and asserts `failed_requests == 0` (`209` requests, `0` failed requests, `0` failed checks in `make lab-3`).
+
+### Design Decisions: Accepted vs. Modified vs. Rejected (Lab 3)
+
+- **Accepted as proposed:**
+  - **Batched `ANY(...)` + covering `INCLUDE (available_qty)` index (`idx_inventory_wh_sku_avail`) and bid composite index (`idx_bids_lot_amount_created`):** Eliminates N+1 round-trips and top-N sorts with zero stale-cache risk.
+  - **`CREATE INDEX CONCURRENTLY` + 4-phase Expand-and-Contract (`V7`–`V9`) + `--migrate-only`:** Enables online index builds and live column splitting without API restarts or write outages.
+- **Modified before accepting:**
+  - **Flyway execution mode:** Added `.sql.conf` (`executeInTransaction=false`) on `V6`/`V8`, set `transactional-lock: false` in `application.yml` and `--migrate-only`, and made `V6` idempotent (`IF NOT EXISTS`).
+  - **DDL & backfill safety guards:** Added `SET lock_timeout = '2s'` before every DDL statement in `V7`–`V9`, `FOR UPDATE SKIP LOCKED` (`5,000` rows/tx, `25ms` pause) in `scripts/backfill_lots_money.sh`, and `LotsMoneyPhase` runtime switching via `AdminMigrationController`.
+- **Rejected:**
+  - **Per-SKU Redis caching for `POST /availability`:** Rejected due to stock staleness/invalidation races under concurrent flash-drop reservations.
+  - **Blocking `CREATE INDEX` or maintenance-window `ALTER TABLE ... NOT NULL DEFAULT ...`:** Rejected due to `SHARE` / `ACCESS EXCLUSIVE` lock queues on live traffic.
+  - **ORM batching (`@BatchSize` / JPA):** Rejected to preserve explicit JDBC SQL control and ADR-001's zero-Hibernate boundary.
+
+### Verification & Prompting Takeaways (Lab 3)
+
+- **Fastest bug-catching guardrails:**
+  - `QueryPerformanceIntegrationTest` parsing `EXPLAIN (FORMAT JSON)` as `app_runtime` catches `Seq Scan`, `Sort`, and missing index usage deterministically inside Testcontainers.
+  - `AvailabilityServiceBatchingTest` verifying `times(1)` repository call count and duplicate/missing/wrong-warehouse edge cases catches accidental N+1 regressions without needing Docker.
+  - `scripts/verify_zero_downtime_migration.sh` driving live k6 traffic (`http_req_failed: rate==0`) across `V7 -> DUAL_WRITE -> backfill -> V8 -> NEW_ONLY -> V9` immediately surfaces any lock stall, constraint violation, or payload mismatch.
+- **Effective prompting & review practices:**
+  - Requiring `make lab-3` to verify `pg_index.indisvalid`, `Heap Fetches: 0`, `Index Scan` / `Index Only Scan`, live zero-downtime migration, and `176/176` Maven tests from `docker compose down -v` ensured schema, SQL plans, and runtime toggles work end-to-end with zero manual intervention.

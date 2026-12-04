@@ -1,0 +1,98 @@
+Lab 3 Post-Optimization Verification (1M+ Row Seeded Postgres Volume)
+Database: flashdrop (PostgreSQL 18-alpine)
+Flyway Migration Applied: V6__add_composite_indexes.sql (non-transactional, CONCURRENTLY)
+
+=== Index Validity Check (pg_index) ===
+SELECT indexrelid::regclass AS idx, indisvalid FROM pg_index WHERE indexrelid::regclass::text LIKE 'idx_%' ORDER BY 1;
+
+                idx                 | indisvalid 
+------------------------------------+------------
+ idx_lots_open_close_time           | t
+ idx_lots_sku_id                    | t
+ idx_reservations_dealer_id         | t
+ idx_reservations_active_expires_at | t
+ idx_reservation_items_sku_id       | t
+ idx_bids_lot_amount_created        | t
+ idx_bids_dealer_id                 | t
+ idx_refresh_tokens_token_family_id | t
+ idx_refresh_tokens_dealer_id       | t
+ idx_lots_seller_dealer_id          | t
+ idx_reservations_held_expires_at   | t
+ idx_inventory_wh_sku_avail         | t
+(12 rows)
+
+=== GET /lots/{id}/bids EXPLAIN (ANALYZE, BUFFERS) ===
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT id, lot_id, dealer_id, amount_cents, created_at
+FROM bids
+WHERE lot_id = '22222222-2222-4222-8222-000000000001'::uuid
+ORDER BY amount_cents DESC, created_at ASC
+LIMIT 20;
+
+                                                                    QUERY PLAN                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit  (cost=0.42..79.65 rows=20 width=64) (actual time=0.097..0.129 rows=20.00 loops=1)
+   Buffers: shared hit=22 read=1
+   ->  Index Scan using idx_bids_lot_amount_created on bids  (cost=0.42..3937.76 rows=994 width=64) (actual time=0.096..0.125 rows=20.00 loops=1)
+         Index Cond: (lot_id = '22222222-2222-4222-8222-000000000001'::uuid)
+         Index Searches: 1
+         Buffers: shared hit=22 read=1
+ Planning:
+   Buffers: shared hit=177
+ Planning Time: 0.786 ms
+ Execution Time: 0.173 ms
+(10 rows)
+
+=== Batched POST /availability EXPLAIN (ANALYZE, BUFFERS) ===
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT sku_id, available_qty
+FROM inventory_items
+WHERE warehouse_id = 'WH-01'
+  AND sku_id = ANY(ARRAY[
+    '00000000-0000-4000-8000-000000000001'::uuid,
+    '00000000-0000-4000-8000-000000000015'::uuid,
+    '00000000-0000-4000-8000-000000000029'::uuid,
+    '00000000-0000-4000-8000-00000000003d'::uuid,
+    '00000000-0000-4000-8000-000000000051'::uuid,
+    '00000000-0000-4000-8000-000000000065'::uuid,
+    '00000000-0000-4000-8000-000000000079'::uuid,
+    '00000000-0000-4000-8000-00000000008d'::uuid,
+    '00000000-0000-4000-8000-0000000000a1'::uuid,
+    '00000000-0000-4000-8000-0000000000b5'::uuid,
+    '00000000-0000-4000-8000-0000000000c9'::uuid,
+    '00000000-0000-4000-8000-0000000000dd'::uuid,
+    '00000000-0000-4000-8000-0000000000f1'::uuid,
+    '00000000-0000-4000-8000-000000000105'::uuid,
+    '00000000-0000-4000-8000-000000000119'::uuid,
+    '00000000-0000-4000-8000-00000000012d'::uuid,
+    '00000000-0000-4000-8000-000000000141'::uuid,
+    '00000000-0000-4000-8000-000000000155'::uuid,
+    '00000000-0000-4000-8000-000000000169'::uuid,
+    '00000000-0000-4000-8000-00000000017d'::uuid,
+    '00000000-0000-4000-8000-000000000191'::uuid,
+    '00000000-0000-4000-8000-0000000001a5'::uuid,
+    '00000000-0000-4000-8000-0000000001b9'::uuid,
+    '00000000-0000-4000-8000-0000000001cd'::uuid,
+    '00000000-0000-4000-8000-0000000001e1'::uuid
+  ]);
+
+ Index Only Scan using idx_inventory_wh_sku_avail on inventory_items  (cost=0.42..114.89 rows=1 width=20) (actual time=0.030..0.032 rows=25.00 loops=1)
+   Index Cond: ((warehouse_id = 'WH-01'::text) AND (sku_id = ANY ('{00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000015,00000000-0000-4000-8000-000000000029,00000000-0000-4000-8000-00000000003d,00000000-0000-4000-8000-000000000051,00000000-0000-4000-8000-000000000065,00000000-0000-4000-8000-000000000079,00000000-0000-4000-8000-00000000008d,00000000-0000-4000-8000-0000000000a1,00000000-0000-4000-8000-0000000000b5,00000000-0000-4000-8000-0000000000c9,00000000-0000-4000-8000-0000000000dd,00000000-0000-4000-8000-0000000000f1,00000000-0000-4000-8000-000000000105,00000000-0000-4000-8000-000000000119,00000000-0000-4000-8000-00000000012d,00000000-0000-4000-8000-000000000141,00000000-0000-4000-8000-000000000155,00000000-0000-4000-8000-000000000169,00000000-0000-4000-8000-00000000017d,00000000-0000-4000-8000-000000000191,00000000-0000-4000-8000-0000000001a5,00000000-0000-4000-8000-0000000001b9,00000000-0000-4000-8000-0000000001cd,00000000-0000-4000-8000-0000000001e1}'::uuid[])))
+   Heap Fetches: 0
+   Index Searches: 1
+   Buffers: shared hit=4
+ Planning:
+   Buffers: shared hit=127
+ Planning Time: 0.464 ms
+ Execution Time: 0.043 ms
+(9 rows)
+
+=== k6 Load Test Summary (scripts/load_lab3_baseline.js, 20 VUs, 30s) ===
+=== Lab 3 Stage 1 Baseline Load Summary (20 VUs, 30s) ===
+  Total HTTP requests : 289043
+  Request rate        : 9581.19 req/s
+  HTTP error rate     : 0.00%
+  http_req_duration (all)    p50=1.43ms  p95=4.15ms  p99=8.07ms  avg=1.83ms
+  POST /availability         p50=1.47ms  p95=4.24ms  p99=8.46ms  avg=1.89ms
+  GET /lots/{id}/bids        p50=1.38ms  p95=4.06ms  p99=7.68ms  avg=1.76ms
+==========================================================
