@@ -3,6 +3,11 @@ package com.flashdrop.api;
 import com.flashdrop.api.config.RequestIdFilter;
 import com.flashdrop.api.repository.InventoryItem;
 import com.flashdrop.api.repository.InventoryRepository;
+import com.flashdrop.api.security.AuthRbacFilter;
+import com.flashdrop.api.security.AuthenticatedPrincipal;
+import com.flashdrop.api.security.JwtService;
+import com.flashdrop.api.security.Role;
+import com.flashdrop.api.security.TenantTransactionTemplate;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -75,20 +80,34 @@ class Lab1PostgresIntegrationTest {
     private RequestIdFilter requestIdFilter;
 
     @Autowired
+    private AuthRbacFilter authRbacFilter;
+
+    @Autowired
+    private JwtService jwtService;
+
+    @Autowired
     private JdbcClient jdbcClient;
 
     @Autowired
     private InventoryRepository inventoryRepository;
 
+    @Autowired
+    private TenantTransactionTemplate tenantTransactionTemplate;
+
+    private static final AuthenticatedPrincipal ADMIN_PRINCIPAL =
+            new AuthenticatedPrincipal(UUID.randomUUID(), Role.ADMIN);
+
     private MockMvc mockMvc;
+    private String adminToken;
     private final List<UUID> createdLotIds = new ArrayList<>();
     private final List<UUID> createdSkuIds = new ArrayList<>();
     private final List<UUID> createdDealerIds = new ArrayList<>();
 
     @BeforeEach
     void setUp() {
+        adminToken = jwtService.mintAccessToken(UUID.randomUUID(), Role.ADMIN);
         mockMvc = MockMvcBuilders.webAppContextSetup(webApplicationContext)
-                .addFilters(requestIdFilter)
+                .addFilters(requestIdFilter, authRbacFilter)
                 .build();
     }
 
@@ -100,9 +119,12 @@ class Lab1PostgresIntegrationTest {
         for (UUID skuId : createdSkuIds) {
             jdbcClient.sql("DELETE FROM inventory_items WHERE sku_id = :skuId").param("skuId", skuId).update();
         }
-        for (UUID dealerId : createdDealerIds) {
-            jdbcClient.sql("DELETE FROM dealers WHERE id = :id").param("id", dealerId).update();
-        }
+        tenantTransactionTemplate.executeWithPrincipal(ADMIN_PRINCIPAL, false, () -> {
+            for (UUID dealerId : createdDealerIds) {
+                jdbcClient.sql("DELETE FROM dealers WHERE id = :id").param("id", dealerId).update();
+            }
+            return null;
+        });
         createdLotIds.clear();
         createdSkuIds.clear();
         createdDealerIds.clear();
@@ -114,6 +136,7 @@ class Lab1PostgresIntegrationTest {
         String email = "dealer-" + uniqueSuffix + "@example.com";
 
         MvcResult dealerResult = mockMvc.perform(post("/dealers")
+                        .header("Authorization", "Bearer " + adminToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
@@ -130,7 +153,7 @@ class Lab1PostgresIntegrationTest {
         UUID dealerId = UUID.fromString(dealerLocation.substring("/dealers/".length()));
         createdDealerIds.add(dealerId);
 
-        mockMvc.perform(get(dealerLocation))
+        mockMvc.perform(get(dealerLocation).header("Authorization", "Bearer " + adminToken))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.id").value(dealerId.toString()))
                 .andExpect(jsonPath("$.email").value(email))
@@ -138,6 +161,7 @@ class Lab1PostgresIntegrationTest {
 
         // Duplicate email -> real Postgres SQLState 23505 -> 409 Conflict ProblemDetail
         mockMvc.perform(post("/dealers")
+                        .header("Authorization", "Bearer " + adminToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
@@ -153,6 +177,7 @@ class Lab1PostgresIntegrationTest {
 
         String skuCode = "SKU-" + uniqueSuffix;
         MvcResult invResult = mockMvc.perform(post("/inventory")
+                        .header("Authorization", "Bearer " + adminToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
@@ -172,13 +197,14 @@ class Lab1PostgresIntegrationTest {
         UUID skuId = UUID.fromString(invLocation.substring("/inventory/".length()));
         createdSkuIds.add(skuId);
 
-        mockMvc.perform(get(invLocation))
+        mockMvc.perform(get(invLocation).header("Authorization", "Bearer " + adminToken))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.sku_id").value(skuId.toString()))
                 .andExpect(jsonPath("$.available_qty").value(8));
 
         // Duplicate sku_code -> 409 Conflict
         mockMvc.perform(post("/inventory")
+                        .header("Authorization", "Bearer " + adminToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
@@ -193,6 +219,7 @@ class Lab1PostgresIntegrationTest {
 
         String closeTime = FIXED_NOW.plusSeconds(7200).toString();
         MvcResult lotLinkedResult = mockMvc.perform(post("/lots")
+                        .header("Authorization", "Bearer " + adminToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
@@ -212,13 +239,14 @@ class Lab1PostgresIntegrationTest {
         UUID linkedLotId = UUID.fromString(lotLinkedResult.getResponse().getHeader("Location").substring("/lots/".length()));
         createdLotIds.add(linkedLotId);
 
-        mockMvc.perform(get("/lots/" + linkedLotId))
+        mockMvc.perform(get("/lots/" + linkedLotId).header("Authorization", "Bearer " + adminToken))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.title").value("Linked Lot"))
                 .andExpect(jsonPath("$.close_time").value(closeTime));
 
         // Unlinked lot (null sku_id)
         MvcResult lotUnlinkedResult = mockMvc.perform(post("/lots")
+                        .header("Authorization", "Bearer " + adminToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
@@ -234,6 +262,7 @@ class Lab1PostgresIntegrationTest {
 
         // close_time <= injected clock.instant() rejected
         mockMvc.perform(post("/lots")
+                        .header("Authorization", "Bearer " + adminToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
@@ -247,7 +276,7 @@ class Lab1PostgresIntegrationTest {
                 .andExpect(jsonPath("$.details[0].field").value("close_time"));
 
         // Non-existent resource -> 404 Not Found
-        mockMvc.perform(get("/lots/" + UUID.randomUUID()))
+        mockMvc.perform(get("/lots/" + UUID.randomUUID()).header("Authorization", "Bearer " + adminToken))
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.code").value("NOT_FOUND"));
     }

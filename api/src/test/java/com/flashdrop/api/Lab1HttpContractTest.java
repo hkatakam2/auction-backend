@@ -7,12 +7,17 @@ import com.flashdrop.api.controller.DealerController;
 import com.flashdrop.api.controller.InventoryController;
 import com.flashdrop.api.controller.LotController;
 import com.flashdrop.api.error.GlobalExceptionHandler;
+import com.flashdrop.api.error.ProblemDetailFactory;
 import com.flashdrop.api.repository.Dealer;
 import com.flashdrop.api.repository.DealerRepository;
 import com.flashdrop.api.repository.InventoryItem;
 import com.flashdrop.api.repository.InventoryRepository;
 import com.flashdrop.api.repository.Lot;
 import com.flashdrop.api.repository.LotRepository;
+import com.flashdrop.api.security.AuthRbacFilter;
+import com.flashdrop.api.security.JwtService;
+import com.flashdrop.api.security.PasswordHasher;
+import com.flashdrop.api.security.Role;
 import com.flashdrop.api.service.DealerService;
 import com.flashdrop.api.service.InventoryService;
 import com.flashdrop.api.service.LotService;
@@ -23,9 +28,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.EmptyResultDataAccessException;
 import org.springframework.http.MediaType;
-import org.springframework.http.ProblemDetail;
 import org.springframework.http.converter.json.JacksonJsonHttpMessageConverter;
-import org.springframework.http.converter.json.ProblemDetailJacksonMixin;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -58,8 +61,10 @@ class Lab1HttpContractTest {
 
     private static final Instant FIXED_NOW = Instant.parse("2026-06-01T12:00:00Z");
     private static final Clock FIXED_CLOCK = Clock.fixed(FIXED_NOW, ZoneOffset.UTC);
+    private static final String TEST_JWT_SECRET = "test-jwt-secret-at-least-32-bytes-long-for-hs256";
 
     private MockMvc mockMvc;
+    private String adminToken;
     private DealerRepository dealerRepository;
     private InventoryRepository inventoryRepository;
     private LotRepository lotRepository;
@@ -100,14 +105,20 @@ class Lab1HttpContractTest {
         when(lotRepository.findById(any(UUID.class)))
                 .thenAnswer(inv -> Optional.ofNullable(lotStore.get(inv.getArgument(0))));
 
-        DealerService dealerService = new DealerService(dealerRepository, FIXED_CLOCK);
+        PasswordHasher passwordHasher = new PasswordHasher();
+        DealerService dealerService = new DealerService(dealerRepository, passwordHasher, FIXED_CLOCK);
         InventoryService inventoryService = new InventoryService(inventoryRepository, FIXED_CLOCK);
         LotService lotService = new LotService(lotRepository, FIXED_CLOCK);
 
-        JsonMapper.Builder mapperBuilder = JsonMapper.builder()
-                .addMixIn(ProblemDetail.class, ProblemDetailJacksonMixin.class);
+        JsonMapper.Builder mapperBuilder = JsonMapper.builder();
         new JacksonConfig().strictJsonMapperCustomizer().customize(mapperBuilder);
-        JacksonJsonHttpMessageConverter jsonConverter = new JacksonJsonHttpMessageConverter(mapperBuilder.build());
+        JsonMapper jsonMapper = mapperBuilder.build();
+        JacksonJsonHttpMessageConverter jsonConverter = new JacksonJsonHttpMessageConverter(jsonMapper);
+
+        ProblemDetailFactory problemDetailFactory = new ProblemDetailFactory();
+        JwtService jwtService = new JwtService(TEST_JWT_SECRET, FIXED_CLOCK);
+        adminToken = jwtService.mintAccessToken(UUID.randomUUID(), Role.ADMIN);
+        AuthRbacFilter authRbacFilter = new AuthRbacFilter(jwtService, problemDetailFactory, jsonMapper);
 
         LocalValidatorFactoryBean validator = new LocalValidatorFactoryBean();
         validator.setConstraintValidatorFactory(new ConstraintValidatorFactory() {
@@ -134,16 +145,17 @@ class Lab1HttpContractTest {
                         new InventoryController(inventoryService),
                         new LotController(lotService)
                 )
-                .setControllerAdvice(new GlobalExceptionHandler())
+                .setControllerAdvice(new GlobalExceptionHandler(problemDetailFactory))
                 .setMessageConverters(jsonConverter)
                 .setValidator(validator)
-                .addFilters(new RequestIdFilter())
+                .addFilters(new RequestIdFilter(), authRbacFilter)
                 .build();
     }
 
     @Test
     void dealersCreateAndGetUseInjectedClockAndSnakeCase() throws Exception {
         MvcResult createResult = mockMvc.perform(post("/dealers")
+                        .header("Authorization", "Bearer " + adminToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
@@ -163,7 +175,7 @@ class Lab1HttpContractTest {
         String location = createResult.getResponse().getHeader("Location");
         assertThat(location).startsWith("/dealers/");
 
-        mockMvc.perform(get(location))
+        mockMvc.perform(get(location).header("Authorization", "Bearer " + adminToken))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.email").value("apex@example.com"))
                 .andExpect(jsonPath("$.created_at").value(FIXED_NOW.toString()));
@@ -172,6 +184,7 @@ class Lab1HttpContractTest {
     @Test
     void inventoryCreateAndGetHappyPath() throws Exception {
         MvcResult createResult = mockMvc.perform(post("/inventory")
+                        .header("Authorization", "Bearer " + adminToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
@@ -193,7 +206,7 @@ class Lab1HttpContractTest {
         String location = createResult.getResponse().getHeader("Location");
         assertThat(location).startsWith("/inventory/");
 
-        mockMvc.perform(get(location))
+        mockMvc.perform(get(location).header("Authorization", "Bearer " + adminToken))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.sku_code").value("SKU-100"));
     }
@@ -202,6 +215,7 @@ class Lab1HttpContractTest {
     void lotsCreateAndGetHappyPath() throws Exception {
         String futureClose = FIXED_NOW.plusSeconds(3600).toString();
         MvcResult createResult = mockMvc.perform(post("/lots")
+                        .header("Authorization", "Bearer " + adminToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
@@ -222,7 +236,7 @@ class Lab1HttpContractTest {
         String location = createResult.getResponse().getHeader("Location");
         assertThat(location).startsWith("/lots/");
 
-        mockMvc.perform(get(location))
+        mockMvc.perform(get(location).header("Authorization", "Bearer " + adminToken))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.title").value("Lot 01 - Rare Watch"));
     }
@@ -230,6 +244,7 @@ class Lab1HttpContractTest {
     @Test
     void rejectsUnknownJsonFieldWith400ProblemDetail() throws Exception {
         MvcResult result = mockMvc.perform(post("/dealers")
+                        .header("Authorization", "Bearer " + adminToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
@@ -253,6 +268,7 @@ class Lab1HttpContractTest {
     @Test
     void rejectsNegativeAvailableQtyAndExceedingTotalQty() throws Exception {
         mockMvc.perform(post("/inventory")
+                        .header("Authorization", "Bearer " + adminToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
@@ -269,6 +285,7 @@ class Lab1HttpContractTest {
                 .andExpect(jsonPath("$.request_id").isNotEmpty());
 
         mockMvc.perform(post("/inventory")
+                        .header("Authorization", "Bearer " + adminToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
@@ -289,6 +306,7 @@ class Lab1HttpContractTest {
         String futureClose = FIXED_NOW.plusSeconds(3600).toString();
         for (long badPrice : new long[]{0L, -500L}) {
             mockMvc.perform(post("/lots")
+                            .header("Authorization", "Bearer " + adminToken)
                             .contentType(MediaType.APPLICATION_JSON)
                             .content("""
                                     {
@@ -309,6 +327,7 @@ class Lab1HttpContractTest {
     void rejectsCloseTimeAtOrBeforeInjectedClockNow() throws Exception {
         for (Instant badCloseTime : new Instant[]{FIXED_NOW, FIXED_NOW.minusSeconds(1)}) {
             mockMvc.perform(post("/lots")
+                            .header("Authorization", "Bearer " + adminToken)
                             .contentType(MediaType.APPLICATION_JSON)
                             .content("""
                                     {
@@ -328,7 +347,7 @@ class Lab1HttpContractTest {
     @Test
     void mapsMissingRowsTo404AndSqlStates23505And23514() throws Exception {
         UUID missingId = UUID.randomUUID();
-        mockMvc.perform(get("/dealers/" + missingId))
+        mockMvc.perform(get("/dealers/" + missingId).header("Authorization", "Bearer " + adminToken))
                 .andExpect(status().isNotFound())
                 .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
                 .andExpect(jsonPath("$.code").value("NOT_FOUND"))
@@ -336,13 +355,14 @@ class Lab1HttpContractTest {
                 .andExpect(jsonPath("$.request_id").isNotEmpty());
 
         when(dealerRepository.findById(missingId)).thenThrow(new EmptyResultDataAccessException(1));
-        mockMvc.perform(get("/dealers/" + missingId))
+        mockMvc.perform(get("/dealers/" + missingId).header("Authorization", "Bearer " + adminToken))
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.code").value("NOT_FOUND"));
 
         doThrow(new DataIntegrityViolationException("dup", new SQLException("unique", "23505")))
                 .when(dealerRepository).insert(any(Dealer.class));
         mockMvc.perform(post("/dealers")
+                        .header("Authorization", "Bearer " + adminToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
@@ -359,6 +379,7 @@ class Lab1HttpContractTest {
         doThrow(new DataIntegrityViolationException("chk", new SQLException("check", "23514")))
                 .when(inventoryRepository).insert(any(InventoryItem.class));
         mockMvc.perform(post("/inventory")
+                        .header("Authorization", "Bearer " + adminToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
@@ -377,7 +398,7 @@ class Lab1HttpContractTest {
 
     @Test
     void mapsInvalidUuidTo400AndUnexpectedErrorTo500WithoutStackTraceLeakAndDistinctRequestIds() throws Exception {
-        MvcResult first = mockMvc.perform(get("/lots/not-a-uuid"))
+        MvcResult first = mockMvc.perform(get("/lots/not-a-uuid").header("Authorization", "Bearer " + adminToken))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("INVALID_PARAMETER"))
                 .andExpect(jsonPath("$.request_id").isNotEmpty())
@@ -386,7 +407,7 @@ class Lab1HttpContractTest {
         doThrow(new RuntimeException("secret db password leaked in stacktrace"))
                 .when(lotRepository).findById(any(UUID.class));
 
-        MvcResult second = mockMvc.perform(get("/lots/" + UUID.randomUUID()))
+        MvcResult second = mockMvc.perform(get("/lots/" + UUID.randomUUID()).header("Authorization", "Bearer " + adminToken))
                 .andExpect(status().isInternalServerError())
                 .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
                 .andExpect(jsonPath("$.code").value("INTERNAL_ERROR"))

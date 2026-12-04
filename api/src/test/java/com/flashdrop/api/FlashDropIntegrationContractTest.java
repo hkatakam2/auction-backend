@@ -1,6 +1,10 @@
 package com.flashdrop.api;
 
 import com.flashdrop.api.config.RequestIdFilter;
+import com.flashdrop.api.security.AuthenticatedPrincipal;
+import com.flashdrop.api.security.JwtService;
+import com.flashdrop.api.security.Role;
+import com.flashdrop.api.security.TenantTransactionTemplate;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -43,8 +47,8 @@ class FlashDropIntegrationContractTest {
             DockerImageName.parse("postgres:18-alpine")
     )
             .withDatabaseName("flashdrop_test")
-            .withUsername("flashdrop")
-            .withPassword("flashdrop");
+            .withUsername("app")
+            .withPassword("app");
 
     @Container
     static final GenericContainer<?> REDIS = new GenericContainer<>(
@@ -56,8 +60,10 @@ class FlashDropIntegrationContractTest {
     @DynamicPropertySource
     static void registerContainerProperties(DynamicPropertyRegistry registry) {
         registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
-        registry.add("spring.datasource.username", POSTGRES::getUsername);
-        registry.add("spring.datasource.password", POSTGRES::getPassword);
+        registry.add("spring.datasource.username", () -> "app_runtime");
+        registry.add("spring.datasource.password", () -> "app_runtime");
+        registry.add("spring.flyway.user", POSTGRES::getUsername);
+        registry.add("spring.flyway.password", POSTGRES::getPassword);
         registry.add("spring.data.redis.host", REDIS::getHost);
         registry.add("spring.data.redis.port", () -> REDIS.getMappedPort(6379));
     }
@@ -77,26 +83,53 @@ class FlashDropIntegrationContractTest {
     @Autowired
     private JsonMapper jsonMapper;
 
+    @Autowired
+    private JwtService jwtService;
+
+    @Autowired
+    private TenantTransactionTemplate tenantTransactionTemplate;
+
+    private static final AuthenticatedPrincipal ADMIN_PRINCIPAL =
+            new AuthenticatedPrincipal(UUID.randomUUID(), Role.ADMIN);
+
     private final HttpClient httpClient = HttpClient.newHttpClient();
+    private String adminToken;
 
     @BeforeEach
     void setUp() {
         mutableClock.set(TestClockConfig.DEFAULT_INITIAL_INSTANT);
-        jdbcClient.sql("TRUNCATE TABLE bids, reservation_items, reservations, lots, inventory_items, dealers CASCADE")
-                .update();
+        adminToken = jwtService.mintAccessToken(ADMIN_PRINCIPAL.dealerId(), Role.ADMIN);
+        tenantTransactionTemplate.executeWithPrincipal(ADMIN_PRINCIPAL, false, () -> {
+            jdbcClient.sql("DELETE FROM refresh_tokens").update();
+            jdbcClient.sql("DELETE FROM bids").update();
+            jdbcClient.sql("DELETE FROM reservation_items").update();
+            jdbcClient.sql("DELETE FROM reservations").update();
+            jdbcClient.sql("DELETE FROM lots").update();
+            jdbcClient.sql("DELETE FROM inventory_items").update();
+            jdbcClient.sql("DELETE FROM dealers").update();
+            return null;
+        });
     }
 
     @Test
     void readinessProbeConfirmsPostgresAndRedisContainersUpAndClockOverridden() throws Exception {
         assertThat(injectedClock).isSameAs(mutableClock);
 
-        HttpResponse<String> response = get("/health/ready");
-        assertThat(response.statusCode()).isEqualTo(200);
+        HttpResponse<String> liveResponse = getUnauthenticated("/health/live");
+        assertThat(liveResponse.statusCode()).isEqualTo(200);
+        JsonNode liveBody = jsonMapper.readTree(liveResponse.body());
+        assertThat(liveBody.path("status").asString()).isEqualTo("UP");
 
-        JsonNode body = jsonMapper.readTree(response.body());
+        HttpResponse<String> readyResponse = getUnauthenticated("/health/ready");
+        assertThat(readyResponse.statusCode()).isEqualTo(200);
+
+        JsonNode body = jsonMapper.readTree(readyResponse.body());
         assertThat(body.path("status").asString()).isEqualTo("UP");
         assertThat(body.path("components").path("db").path("status").asString()).isEqualTo("UP");
         assertThat(body.path("components").path("redis").path("status").asString()).isEqualTo("UP");
+
+        HttpResponse<String> unauthLots = getUnauthenticated("/lots");
+        assertErrorResponse(unauthLots, 401, "UNAUTHORIZED");
     }
 
     @Test
@@ -130,11 +163,15 @@ class FlashDropIntegrationContractTest {
         assertThat(dealerFetched.path("id").asString()).isEqualTo(dealerId.toString());
         assertThat(Instant.parse(dealerFetched.path("created_at").asString())).isEqualTo(pinned);
 
-        Instant dealerDbCreatedAt = jdbcClient.sql("SELECT created_at FROM dealers WHERE id = :id")
-                .param("id", dealerId)
-                .query(OffsetDateTime.class)
-                .single()
-                .toInstant();
+        Instant dealerDbCreatedAt = tenantTransactionTemplate.executeWithPrincipal(
+                ADMIN_PRINCIPAL,
+                true,
+                () -> jdbcClient.sql("SELECT created_at FROM dealers WHERE id = :id")
+                        .param("id", dealerId)
+                        .query(OffsetDateTime.class)
+                        .single()
+                        .toInstant()
+        );
         assertThat(dealerDbCreatedAt).isEqualTo(pinned);
 
         // 2. Inventory create + fetch + DB persisted created_at check
@@ -340,12 +377,22 @@ class FlashDropIntegrationContractTest {
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create("http://localhost:" + port + path))
                 .header("Content-Type", MediaType.APPLICATION_JSON_VALUE)
+                .header("Authorization", "Bearer " + adminToken)
                 .POST(HttpRequest.BodyPublishers.ofString(jsonBody))
                 .build();
         return httpClient.send(request, HttpResponse.BodyHandlers.ofString());
     }
 
     private HttpResponse<String> get(String path) throws IOException, InterruptedException {
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create("http://localhost:" + port + path))
+                .header("Authorization", "Bearer " + adminToken)
+                .GET()
+                .build();
+        return httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    private HttpResponse<String> getUnauthenticated(String path) throws IOException, InterruptedException {
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create("http://localhost:" + port + path))
                 .GET()

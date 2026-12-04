@@ -18,7 +18,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 class ClockDisciplineTest {
 
     private static final Pattern FORBIDDEN_TIME_CALLS = Pattern.compile(
-            "\\b(?:Instant|LocalDateTime|OffsetDateTime|ZonedDateTime|LocalDate)\\.now\\s*\\(|\\bSystem\\.currentTimeMillis\\s*\\("
+            "\\b(?:Instant|LocalDateTime|OffsetDateTime|ZonedDateTime|LocalDate)\\.now\\s*\\("
+                    + "|\\bSystem\\.currentTimeMillis\\s*\\("
+                    + "|\\bnew\\s+(?:java\\.util\\.)?Date\\s*\\("
     );
 
     @Test
