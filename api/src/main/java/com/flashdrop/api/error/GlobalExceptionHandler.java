@@ -4,6 +4,7 @@ import com.flashdrop.api.config.RequestIdFilter;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.dao.EmptyResultDataAccessException;
@@ -22,19 +23,27 @@ import org.springframework.web.method.annotation.MethodArgumentTypeMismatchExcep
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 import tools.jackson.databind.exc.UnrecognizedPropertyException;
 
-import java.net.URI;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
-import java.util.UUID;
 
 @RestControllerAdvice
 public class GlobalExceptionHandler {
 
     private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
+
+    private final ProblemDetailFactory problemDetailFactory;
+
+    public GlobalExceptionHandler() {
+        this(new ProblemDetailFactory());
+    }
+
+    @Autowired
+    public GlobalExceptionHandler(ProblemDetailFactory problemDetailFactory) {
+        this.problemDetailFactory = problemDetailFactory;
+    }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
     public ResponseEntity<ProblemDetail> handleValidation(
@@ -126,6 +135,36 @@ public class GlobalExceptionHandler {
                 "Bad Request",
                 "Invalid value for parameter '" + ex.getName() + "'",
                 Map.of("parameter", ex.getName()),
+                request
+        );
+    }
+
+    @ExceptionHandler(UnauthorizedException.class)
+    public ResponseEntity<ProblemDetail> handleUnauthorized(
+            UnauthorizedException ex,
+            HttpServletRequest request
+    ) {
+        return buildProblem(
+                HttpStatus.UNAUTHORIZED,
+                ex.getCode(),
+                "Unauthorized",
+                ex.getMessage(),
+                ex.getDetails(),
+                request
+        );
+    }
+
+    @ExceptionHandler(ForbiddenException.class)
+    public ResponseEntity<ProblemDetail> handleForbidden(
+            ForbiddenException ex,
+            HttpServletRequest request
+    ) {
+        return buildProblem(
+                HttpStatus.FORBIDDEN,
+                ex.getCode(),
+                "Forbidden",
+                ex.getMessage(),
+                ex.getDetails(),
                 request
         );
     }
@@ -281,31 +320,14 @@ public class GlobalExceptionHandler {
             Object details,
             HttpServletRequest request
     ) {
-        String requestId = resolveRequestId(request);
-        ProblemDetail problem = ProblemDetail.forStatusAndDetail(status, message);
-        problem.setType(URI.create("urn:flashdrop:error:" + code.toLowerCase(Locale.ROOT).replace('_', '-')));
-        problem.setTitle(title);
-        if (request != null && request.getRequestURI() != null) {
-            problem.setInstance(URI.create(request.getRequestURI()));
-        }
-        problem.setProperty("code", code);
-        problem.setProperty("message", message);
-        problem.setProperty("details", details != null ? details : Map.of());
-        problem.setProperty("request_id", requestId);
-
+        ProblemDetail problem = problemDetailFactory.build(status, code, title, message, details, request);
         return ResponseEntity.status(status)
                 .contentType(MediaType.APPLICATION_PROBLEM_JSON)
                 .body(problem);
     }
 
-    private static String resolveRequestId(HttpServletRequest request) {
-        if (request != null) {
-            Object attr = request.getAttribute(RequestIdFilter.REQUEST_ID_ATTRIBUTE);
-            if (attr instanceof String id && !id.isBlank()) {
-                return id;
-            }
-        }
-        return UUID.randomUUID().toString();
+    private String resolveRequestId(HttpServletRequest request) {
+        return problemDetailFactory.resolveRequestId(request);
     }
 
     private static <T extends Throwable> T findCause(Throwable root, Class<T> targetType) {

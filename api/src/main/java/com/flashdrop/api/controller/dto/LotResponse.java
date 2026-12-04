@@ -8,6 +8,7 @@ import java.util.UUID;
 public record LotResponse(
         UUID id,
         UUID skuId,
+        UUID sellerDealerId,
         String title,
         String description,
         long startingPriceCents,
@@ -24,6 +25,7 @@ public record LotResponse(
         return new LotResponse(
                 lot.id(),
                 lot.skuId(),
+                lot.sellerDealerId(),
                 lot.title(),
                 lot.description(),
                 lot.startingPriceCents(),

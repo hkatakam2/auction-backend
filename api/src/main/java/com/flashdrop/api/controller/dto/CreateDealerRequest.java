@@ -19,6 +19,15 @@ public record CreateDealerRequest(
                 regexp = "ACTIVE|SUSPENDED|INACTIVE",
                 message = "must be one of: ACTIVE, SUSPENDED, INACTIVE"
         )
-        String status
+        String status,
+
+        @Size(max = 128, message = "must not exceed 128 characters")
+        String password,
+
+        @Pattern(
+                regexp = "DEALER|SUPPORT_READONLY|ADMIN",
+                message = "must be one of: DEALER, SUPPORT_READONLY, ADMIN"
+        )
+        String role
 ) {
 }

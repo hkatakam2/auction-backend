@@ -9,6 +9,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -85,5 +86,10 @@ public class InventoryService {
     public InventoryItem getInventory(UUID skuId) {
         return inventoryRepository.findBySkuId(skuId)
                 .orElseThrow(() -> new ResourceNotFoundException("inventory_item", skuId.toString()));
+    }
+
+    @Transactional(readOnly = true)
+    public List<InventoryItem> listInventory() {
+        return inventoryRepository.findAll();
     }
 }

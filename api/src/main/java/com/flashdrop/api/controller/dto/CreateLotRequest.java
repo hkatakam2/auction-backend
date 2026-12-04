@@ -13,6 +13,8 @@ import java.util.UUID;
 public record CreateLotRequest(
         UUID skuId,
 
+        UUID sellerDealerId,
+
         @NotBlank(message = "must not be blank")
         @Size(max = 255, message = "must not exceed 255 characters")
         String title,

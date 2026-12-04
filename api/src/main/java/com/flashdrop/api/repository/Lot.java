@@ -6,6 +6,7 @@ import java.util.UUID;
 public record Lot(
         UUID id,
         UUID skuId,
+        UUID sellerDealerId,
         String title,
         String description,
         long startingPriceCents,

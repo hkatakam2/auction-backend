@@ -6,6 +6,7 @@ import org.springframework.stereotype.Repository;
 
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -65,5 +66,16 @@ public class InventoryRepository {
                 .param("skuId", skuId)
                 .query(ROW_MAPPER)
                 .optional();
+    }
+
+    public List<InventoryItem> findAll() {
+        return jdbcClient.sql("""
+                        SELECT sku_id, sku_code, name, unit_price_cents, total_qty,
+                               available_qty, status, version, created_at, updated_at
+                        FROM inventory_items
+                        ORDER BY created_at DESC, sku_id ASC
+                        """)
+                .query(ROW_MAPPER)
+                .list();
     }
 }

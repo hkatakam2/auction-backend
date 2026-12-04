@@ -8,6 +8,8 @@ public record Dealer(
         String name,
         String email,
         String status,
+        String passwordHash,
+        String role,
         Instant createdAt,
         Instant updatedAt
 ) {

@@ -2,8 +2,13 @@ package com.flashdrop.api.controller;
 
 import com.flashdrop.api.controller.dto.CreateInventoryRequest;
 import com.flashdrop.api.controller.dto.InventoryResponse;
+import com.flashdrop.api.error.ForbiddenException;
 import com.flashdrop.api.repository.InventoryItem;
+import com.flashdrop.api.security.AuthContext;
+import com.flashdrop.api.security.AuthenticatedPrincipal;
+import com.flashdrop.api.security.Role;
 import com.flashdrop.api.service.InventoryService;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -14,6 +19,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.net.URI;
+import java.util.List;
 import java.util.UUID;
 
 @RestController
@@ -39,6 +45,18 @@ public class InventoryController {
         return ResponseEntity
                 .created(URI.create("/inventory/" + created.skuId()))
                 .body(InventoryResponse.from(created));
+    }
+
+    @GetMapping
+    public ResponseEntity<List<InventoryResponse>> listInventory(HttpServletRequest httpRequest) {
+        AuthenticatedPrincipal principal = AuthContext.requirePrincipal(httpRequest);
+        if (principal.role() == Role.DEALER) {
+            throw new ForbiddenException("DEALER role cannot list all inventory items");
+        }
+        List<InventoryResponse> items = inventoryService.listInventory().stream()
+                .map(InventoryResponse::from)
+                .toList();
+        return ResponseEntity.ok(items);
     }
 
     @GetMapping("/{skuId}")

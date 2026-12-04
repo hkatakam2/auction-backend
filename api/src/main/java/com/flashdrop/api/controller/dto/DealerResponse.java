@@ -10,6 +10,7 @@ public record DealerResponse(
         String name,
         String email,
         String status,
+        String role,
         Instant createdAt,
         Instant updatedAt
 ) {
@@ -19,6 +20,7 @@ public record DealerResponse(
                 dealer.name(),
                 dealer.email(),
                 dealer.status(),
+                dealer.role(),
                 dealer.createdAt(),
                 dealer.updatedAt()
         );

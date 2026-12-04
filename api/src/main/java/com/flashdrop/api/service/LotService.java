@@ -9,6 +9,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -26,6 +27,7 @@ public class LotService {
     @Transactional
     public Lot createLot(
             UUID skuId,
+            UUID sellerDealerId,
             String title,
             String description,
             long startingPriceCents,
@@ -63,6 +65,7 @@ public class LotService {
         Lot lot = new Lot(
                 UUID.randomUUID(),
                 skuId,
+                sellerDealerId,
                 title,
                 description,
                 startingPriceCents,
@@ -83,5 +86,10 @@ public class LotService {
     public Lot getLot(UUID id) {
         return lotRepository.findById(id)
                 .orElseThrow(() -> new ResourceNotFoundException("lot", id.toString()));
+    }
+
+    @Transactional(readOnly = true)
+    public List<Lot> listLots() {
+        return lotRepository.findAll();
     }
 }
