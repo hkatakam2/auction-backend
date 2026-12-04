@@ -79,3 +79,89 @@ This log records where AI-generated code, schema definitions, validation rules, 
 - **Effective prompting & review practices:**
   - Explicitly specifying failure-mode tests (duplicate key -> `409`, check violation -> `400`, unknown JSON property -> `400 UNKNOWN_FIELD`, clock boundary -> `400 INVALID_CLOSE_TIME`, unhandled exception -> `500` without stacktrace) prevented superficial happy-path-only implementations.
   - Requiring a single-command clean verification target (`make lab-1` starting from `docker compose down -v`) surfaced Compose volume and readiness assumptions immediately rather than masking them behind stale local state.
+
+---
+
+## Lab 2: Auth, RBAC & PostgreSQL RLS Review Log
+
+### Observed AI Bugs & Corrections (Lab 2)
+
+| Date / Lab | Component / Area | AI Output | Observed Bug / Failure Mode | Fix & Reasoning | Preventive Guardrail |
+| --- | --- | --- | --- | --- | --- |
+| 2026-12-03 / Lab 2 | Refresh Token Reuse (`AuthService.refresh`) | Used plain `@Transactional` while calling `revokeFamily(...)` before throwing `UnauthorizedException` | Spring's default `@Transactional` rolls back on `RuntimeException`, silently reverting `revokeFamily` whenever `401 REFRESH_TOKEN_REUSED` is thrown so compromised tokens stay active | Added `@Transactional(noRollbackFor = UnauthorizedException.class)` and `SELECT ... FOR UPDATE` (`findByTokenHashForUpdate`) so family revocation commits on reuse detection | `Lab2AuthAndRbacIntegrationTest.refreshTokenRotationReuseDetectionRevokesEntireFamilyWithoutRollback`, `AuthTokenLifecycleIntegrationTest` |
+| 2026-12-03 / Lab 2 | JWT Clock & Filter Error Serialization (`JwtService`, `JacksonConfig`, `AuthRbacFilter`) | Default `JWT.require(...)` verification without `Clock` + filter-written `ProblemDetail` without Jackson mixin | `java-jwt` falls back to system wall clock instead of `MutableClock` during verification, and filter-level `JsonMapper` drops `ProblemDetail` properties without `ProblemDetailJacksonMixin` | Built `JWTVerifier` with `.acceptLeeway(0)` and `.build(clock)`, registered `ProblemDetailJacksonMixin` in `JacksonConfig`, and reused `ProblemDetailFactory` in `AuthRbacFilter` | `ClockDisciplineTest`, `AuthCryptoAndJwtTest`, `AuthTokenLifecycleIntegrationTest`, `AuthorizationMatrixIntegrationTest` |
+| 2026-12-03 / Lab 2 | RBAC Path Matching & Ownership (`AuthRbacFilter`, `LotController`, `ReservationService`) | Coarse path prefix checks and trusting client-supplied `seller_dealer_id` / `dealer_id` | Unnormalized paths (`..`, `//`, trailing slash) or omitted/spoofed `seller_dealer_id` / `dealer_id` allow `DEALER` callers to bypass segment rules or attribute lots/reservations to another dealer | Added `normalizePath`, `hasUnsafePathSyntax`, `isSingleSegmentChild`, and explicit `DEALER` ownership checks in `LotController` and `ReservationService` | `AuthorizationMatrixIntegrationTest` (97 parameterized cases), `Lab2AuthAndRbacIntegrationTest` |
+| 2026-12-03 / Lab 2 | PostgreSQL RLS & Pool Context (`V2`, `V4`, `TenantTransactionTemplate`, `DealerRepository`) | Enabled `FORCE ROW LEVEL SECURITY` on `dealers` alongside table-owner/unscoped login queries | Unauthenticated `/auth/login` cannot read `dealers` under fail-closed RLS, while table-owner connections bypass RLS and session-level `SET` leaks tenant GUCs across pooled Hikari connections | Separated `app` (Flyway) from `app_runtime` (`NOBYPASSRLS`, DML-only), added `SECURITY DEFINER` `auth_lookup_dealer_by_email(TEXT)`, and bound GUCs via `set_config(..., ?, true)` | `Lab2RoleSeparationAndAuthSchemaTest`, `RowLevelSecurityIntegrationTest`, `Lab2RlsTenantIsolationTest`, `ConnectionPoolIsolationIntegrationTest` |
+
+### Detailed Bug / Review Entries (Lab 2)
+
+#### Entry 1: Refresh Token Reuse Detection Rolling Back Family Revocation
+
+- **Date / Context:** 2026-12-03 / Lab 2 (`AuthService.refresh`, `RefreshTokenRepository`)
+- **What AI Generated:**
+  Initial `AuthService.refresh(...)` used standard `@Transactional`, detected `existing.revokedAt() != null`, called `refreshTokenRepository.revokeFamily(existing.tokenFamilyId(), now)`, and immediately threw `UnauthorizedException("REFRESH_TOKEN_REUSED", ...)`.
+- **Observed Bug or Subtle Risk:**
+  Because `UnauthorizedException` is an unchecked `RuntimeException`, Spring's transaction interceptor marked the transaction for rollback as soon as the exception escaped `refresh(...)`. The `UPDATE refresh_tokens SET revoked_at = ...` statement executed inside the transaction was rolled back right before returning HTTP `401`, leaving the still-valid child refresh token (`rt3`) unrevoked for an attacker or compromised client to keep using.
+- **My Reasoning & Fix:**
+  1. Annotated `AuthService.refresh(...)` with `@Transactional(noRollbackFor = UnauthorizedException.class)` so security state changes (`revokeFamily`) commit even when the HTTP response is `401`.
+  2. Paired this with `SELECT ... FOR UPDATE` in `RefreshTokenRepository.findByTokenHashForUpdate` so concurrent refresh requests serialize on the same token row and cannot race past rotation.
+- **Verification Added:**
+  - `Lab2AuthAndRbacIntegrationTest.refreshTokenRotationReuseDetectionRevokesEntireFamilyWithoutRollback` rotates `rt1 -> rt2 -> rt3`, replays `rt1`, asserts `401 REFRESH_TOKEN_REUSED`, queries PostgreSQL directly to confirm all 3 rows in `token_family_id` have `revoked_at IS NOT NULL`, and verifies `rt3` is rejected with `401`.
+  - `AuthTokenLifecycleIntegrationTest.refreshRotationAndReplayRevokesEntireTokenFamily` independently verifies token family revocation and rotation linkage.
+
+#### Entry 2: JWT `Clock` Binding & Filter-Level RFC 9457 `ProblemDetail` Serialization
+
+- **Date / Context:** 2026-12-03 / Lab 2 (`JwtService`, `JacksonConfig`, `AuthRbacFilter`, `ProblemDetailFactory`)
+- **What AI Generated:**
+  Standard `java-jwt` verifier configuration uses `JWT.require(algorithm)...build()` (system wall clock) and `AuthRbacFilter` runs before `@RestControllerAdvice`, serializing `ProblemDetail` directly to the `HttpServletResponse` stream rather than going through Spring MVC's `HttpMessageConverter`.
+- **Observed Bug or Subtle Risk:**
+  - Without `.build(clock)` and `.acceptLeeway(0)`, `JWTVerifier` ignores Spring's injected `Clock` / `MutableClock`, making deterministic expiration tests either rely on `Thread.sleep` or pass falsely past `exp`.
+  - Under Jackson 3 / Spring Boot 4, serializing `ProblemDetail` directly via `JsonMapper` without `ProblemDetailJacksonMixin` drops or misformats RFC 9457 fields (`properties` / `code` / `request_id`), breaking the Lab 1 error contract on `401`/`403` responses.
+- **My Reasoning & Fix:**
+  1. Built the verifier via `((JWTVerifier.BaseVerification) JWT.require(algorithm).acceptLeeway(0)...).build(clock)` and checked `exp.isAfter(now)` / `!iat.isAfter(now)` against `clock.instant()`.
+  2. Registered `ProblemDetailJacksonMixin` in `JacksonConfig.strictJsonMapperCustomizer()` and extracted `ProblemDetailFactory` so both `AuthRbacFilter` and `GlobalExceptionHandler` emit identical `application/problem+json` envelopes with `code`, `message`, `details`, and `request_id`.
+- **Verification Added:**
+  - `AuthCryptoAndJwtTest` verifies deterministic boundary behavior at `14m59s` (valid), `15m00s` (`TOKEN_EXPIRED`), and `15m01s`, plus `alg=none` and tampered-signature rejection.
+  - `Lab2AuthAndRbacIntegrationTest` and `AuthorizationMatrixIntegrationTest` assert `401`/`403` `ProblemDetail` structure, `code`, `details`, and matching `X-Request-Id` headers across every filter-rejected path.
+
+#### Entry 3: PostgreSQL RLS Pre-Auth Lookup, `app_runtime` Role Separation, and Pool Bleed
+
+- **Date / Context:** 2026-12-03 / Lab 2 (`V2__auth_and_refresh_tokens.sql`, `V4__enable_rls_policies.sql`, `TenantTransactionTemplate`, `DealerRepository`)
+- **What AI Generated:**
+  Early RLS designs either kept a single database user (`app`) for both Flyway and runtime queries, relied on direct `SELECT ... FROM dealers WHERE email = :email` during login, or risked using session-level `SET app.current_dealer_id = ...`.
+- **Observed Bug or Subtle Risk:**
+  - Connecting the app pool as table owner `app` silently bypasses RLS unless `FORCE ROW LEVEL SECURITY` and a `NOBYPASSRLS` role are enforced—and running as owner still permits accidental DDL/`TRUNCATE` or `flyway_schema_history` reads.
+  - With `FORCE ROW LEVEL SECURITY` active on `dealers`, unauthenticated `/auth/login` has no tenant GUC and returns 0 rows.
+  - Session-level `SET` leaks tenant identity across HikariCP connections on rollback or unhandled exceptions.
+- **My Reasoning & Fix:**
+  1. Created least-privilege `app_runtime` (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`, DML-only grants, `flyway_schema_history` revoked) in `V2` while keeping Flyway on `app`.
+  2. Enabled and forced RLS on `dealers`, `reservations`, and `reservation_items` in `V4`, and added minimal `SECURITY DEFINER` function `public.auth_lookup_dealer_by_email(TEXT)` (`OWNER TO app`, `SET search_path = public`, `EXECUTE` granted only to `app_runtime`) for active-dealer login lookup.
+  3. Implemented `TenantTransactionTemplate` with parameterized `SELECT set_config('app.current_dealer_id', ?, true)` and `SELECT set_config('app.current_role', ?, true)` inside Spring transactions so commit or rollback clears context automatically.
+- **Verification Added:**
+  - `Lab2RoleSeparationAndAuthSchemaTest` confirms runtime `current_user = 'app_runtime'` and verifies SQLState `42501` on `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, and `SELECT ... FROM flyway_schema_history`.
+  - `RowLevelSecurityIntegrationTest` and `Lab2RlsTenantIsolationTest` verify missing-`WHERE` queries, cross-tenant `42501` rejections, fail-closed empty context, and `SUPPORT_READONLY` read-only enforcement.
+  - `ConnectionPoolIsolationIntegrationTest` pins HikariCP to `maximum-pool-size=1` and asserts zero GUC bleed across committed and rolled-back transactions on the same `pg_backend_pid()`.
+
+### Design Decisions: Accepted vs. Modified vs. Rejected (Lab 2)
+
+- **Accepted as proposed:**
+  - **15m HS256 access JWT + 7d SHA-256 hashed rotating refresh tokens (`refresh_tokens`):** Fast stateless request auth with bounded token exposure and family-based replay detection.
+  - **Spring Boot `OncePerRequestFilter` (`AuthRbacFilter`) + `TenantTransactionTemplate`:** Explicit, transparent request authentication and transaction-scoped DB context without pulling in Spring Security's full filter-chain/session machinery.
+- **Modified before accepting:**
+  - **Transaction semantics on token reuse (`AuthService.refresh`):** Added `noRollbackFor = UnauthorizedException.class` and `FOR UPDATE` row locking so family revocation survives the `401` exception.
+  - **Filter error formatting & path checks (`AuthRbacFilter`, `JacksonConfig`):** Unified on `ProblemDetailFactory` + `ProblemDetailJacksonMixin` and tightened path normalization (`..`, `//`, single-segment child checks).
+  - **Lab 1 contract tests (`FlashDropIntegrationContractTest`, `Lab1HttpContractTest`, `Lab1PostgresIntegrationTest`):** Updated to authenticate domain calls while explicitly asserting `/health/live` and `/health/ready` remain public and preserving all clock-determinism tests.
+- **Rejected:**
+  - **Session-level `SET` / `RESET` for RLS GUCs:** Rejected in favor of transaction-local `set_config(..., true)` to prevent pool bleed on rollbacks.
+  - **Application-only `WHERE dealer_id = ...` filtering or single owner DB user:** Rejected in favor of `app_runtime` (`NOBYPASSRLS`) + `ENABLE`/`FORCE ROW LEVEL SECURITY`.
+  - **Raw `dealers` table `SELECT` policy for unauthenticated login:** Rejected in favor of narrow `SECURITY DEFINER` `auth_lookup_dealer_by_email(TEXT)` scoped to active accounts.
+
+### Verification & Prompting Takeaways (Lab 2)
+
+- **Fastest bug-catching guardrails:**
+  - Single-connection pool isolation tests (`hikari.maximum-pool-size=1` checking `pg_backend_pid()`) immediately prove whether tenant GUCs leak across commits and rollbacks.
+  - Parameterized `AuthorizationMatrixIntegrationTest` (97 actor x endpoint cases) catches subtle `401` vs. `403` vs. `404` and ownership-spoofing discrepancies across all roles in one run.
+  - Running `SELECT id FROM reservations` without a `WHERE` clause in `RowLevelSecurityIntegrationTest` directly proves database-layer isolation rather than testing application mocks.
+- **Effective prompting & review practices:**
+  - Explicitly pairing happy-path auth with adversarial failure cases (replaying `rt1` after `rt2 -> rt3` rotation, advancing `MutableClock` by `14m59s` vs. `15m00s`, inserting for a sibling dealer, querying `flyway_schema_history` as `app_runtime`) prevented superficial security implementations.
+  - Verifying `make lab-2` from `docker compose down -v` and running `mvn test` with all env vars unset ensured Flyway `app` vs. `app_runtime` bootstrapping and CI execution work with zero manual setup.
